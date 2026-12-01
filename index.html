@@ -305,7 +305,7 @@ section + section { margin-top: 56px; }
         <div class="project-header"><h3 class="project-title">Roast Bot: a Chat Model on a $50 FPGA</h3></div>
         <div class="project-body">
           <button class="demo-open" type="button" id="rb-open"><span class="g" aria-hidden="true">&gt;</span> Talk to it</button>
-          <p class="project-desc">A chatbot that roasts you, running entirely on a Tang Nano 20K FPGA. I originally made an LLM that sounded like one of my friends, and after finding it so funny, I decided to make this. It's a 16-layer, 12M-parameter language model that I trained and then built the hardware for. It runs on integer-only math. The model fills the board's whole 8 MB of memory, and a reply takes about 6 seconds. Be warned - it's pretty mean.</p>
+          <p class="project-desc">A chatbot that roasts you, running entirely on a Tang Nano 20K FPGA. I originally made an LLM that sounded like one of my friends, and after finding it so funny, I decided to make this. It's a 16-layer, 12M-parameter language model that I trained and then built the hardware for. It runs on integer-only math. The model fills the board's whole 8 MB of memory, and a reply takes about 8 seconds. Be warned - it's pretty mean.</p>
           <div class="foot">
             <div class="tech"><span class="pill">SystemVerilog</span><span class="pill">Python</span><span class="pill">PyTorch</span><span class="pill">Yosys</span><span class="pill">Verilator</span><span class="pill">cocotb</span></div>
           </div>
@@ -451,7 +451,7 @@ section + section { margin-top: 56px; }
     <div class="term-bar"><span class="t" id="rb-title">finn@finnfreas.com: ~/roastbot-fpga</span><button type="button" class="term-x" id="rb-close">esc ✕</button></div>
     <div class="term-body">
       <p><span class="ps">$</span> <span class="cmd">./chat.sh --device your-browser</span></p>
-      <p class="cm"># the same integer math as the FPGA, running on this page. it writes several replies and keeps the one that best answers you, so each takes a few seconds. it swears a lot.</p>
+      <p class="cm"># the same integer math as the FPGA, running on this page. it writes several replies and a small learned picker keeps the one that fits your message best, so a reply can take a few seconds. it swears a lot.</p>
       <p class="cm" id="rb-seed"></p>
       <p class="term-log" id="rb-status" aria-live="polite"></p>
       <div class="rb-log" id="rb-log" aria-live="polite"></div>
@@ -675,9 +675,24 @@ pick a photo of litter, or run the example.</div></div>
       const p = document.createElement("p");
       p.className = cls;
       if (who) { const b = document.createElement("b"); b.textContent = who + "> "; p.append(b); }
-      p.append(document.createTextNode(text));
+      const node = document.createTextNode(text);
+      p.append(node);
       log.append(p);
       log.scrollTop = log.scrollHeight;
+      return node;
+    };
+    const still = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const typeOut = async texts => {
+      for (const t of texts) {
+        if (still) { line("bot", "roast bot", t); continue; }
+        const node = line("bot", "roast bot", ""), chars = Array.from(t);
+        const step = Math.max(6, Math.min(22, 900 / chars.length));
+        for (const c of chars) {
+          node.data += c;
+          log.scrollTop = log.scrollHeight;
+          await new Promise(r => setTimeout(r, step));
+        }
+      }
     };
     const setBusy = v => { busy = v; input.disabled = send.disabled = !ready || v; if (!v && ready) input.focus(); };
     const start = () => {
@@ -688,10 +703,11 @@ pick a photo of litter, or run the example.</div></div>
         if (m.type === "progress") status.textContent = `> downloading the model… ${Math.round(m.frac * 100)}%`;
         else if (m.type === "ready") { ready = true; $("rb-seed").textContent = `# seed ${m.seed}: the same chat replays with ./chat.sh --seed ${m.seed}`; status.textContent = "> model loaded. say something."; setBusy(false); }
         else if (m.type === "reply") {
-          m.texts.forEach(t => line("bot", "roast bot", t));
-          line("meta", "", `  [${m.tokens} tokens, ${(m.ms / 1000).toFixed(1)} s in your browser]`);
           status.textContent = "";
-          setBusy(false);
+          typeOut(m.texts).then(() => {
+            line("meta", "", `  [${m.tokens} tokens, ${(m.ms / 1000).toFixed(1)} s in your browser]`);
+            setBusy(false);
+          });
         } else if (m.type === "reset") { log.textContent = ""; status.textContent = "> conversation cleared."; setBusy(false); }
         else if (m.type === "error") { status.textContent = "Sorry, something went wrong: " + m.message; setBusy(false); }
       };
@@ -702,6 +718,12 @@ pick a photo of litter, or run the example.</div></div>
       e.preventDefault();
       const text = input.value.trim();
       if (!text || !ready || busy) return;
+      if (text.startsWith("/")) {
+        input.value = "";
+        if (text.slice(1).trim().split(/\s+/)[0] === "reset") { setBusy(true); worker.postMessage({ type: "reset" }); }
+        else status.textContent = "> only /reset works here.";
+        return;
+      }
       line("you", "you", text);
       input.value = "";
       status.textContent = "> roast bot is typing…";

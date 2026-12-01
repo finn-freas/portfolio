@@ -20,6 +20,53 @@ function bitLength(n) {
   while (n >= 1) { n = Math.floor(n / 2); b++; }
   return b;
 }
+function isPySpace(c) {
+  return (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c === 0x85 || c === 0xa0 || c === 0x1680 ||
+    (c >= 0x2000 && c <= 0x200a) || c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000;
+}
+function pyStrip(s) {
+  let a = 0, b = s.length;
+  while (a < b && isPySpace(s.charCodeAt(a))) a++;
+  while (b > a && isPySpace(s.charCodeAt(b - 1))) b--;
+  return s.slice(a, b);
+}
+function pyRstrip(s) {
+  let b = s.length;
+  while (b > 0 && isPySpace(s.charCodeAt(b - 1))) b--;
+  return s.slice(0, b);
+}
+function pySum(xs) {
+  if (!xs.length) return 0;
+  let f = 0 + xs[0], c = 0;
+  for (let i = 1; i < xs.length; i++) {
+    const x = xs[i], t = f + x;
+    if (Math.abs(f) >= Math.abs(x)) c += (f - t) + x;
+    else c += (x - t) + f;
+    f = t;
+  }
+  if (c && Number.isFinite(c)) f += c;
+  return f;
+}
+function npPairwise(a, lo, n) {
+  if (n < 8) {
+    let res = -0;
+    for (let i = 0; i < n; i++) res += a[lo + i];
+    return res;
+  }
+  if (n <= 128) {
+    const r = [];
+    for (let j = 0; j < 8; j++) r.push(a[lo + j]);
+    let i = 8;
+    for (; i < n - (n % 8); i += 8) for (let j = 0; j < 8; j++) r[j] += a[lo + i + j];
+    let res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+    for (; i < n; i++) res += a[lo + i];
+    return res;
+  }
+  let n2 = Math.floor(n / 2);
+  n2 -= n2 % 8;
+  return npPairwise(a, lo, n2) + npPairwise(a, lo + n2, n - n2);
+}
+function npMean(a) { return npPairwise(a, 0, a.length) / a.length; }
 
 function loadModel(meta, buf) {
   const view = (name) => {
@@ -27,49 +74,113 @@ function loadModel(meta, buf) {
     const T = { int8: Int8Array, uint8: Uint8Array, int16: Int16Array, int32: Int32Array }[e.dtype];
     return new T(buf, e.offset, e.nbytes / T.BYTES_PER_ELEMENT);
   };
-  const unpack4 = (name) => {
-    const e = meta.index[name];
-    const n = e.shape.reduce((a, b) => a * b, 1);
-    const src = new Uint8Array(buf, e.offset, e.nbytes);
-    const out = new Int8Array(n);
-    for (let i = 0; i < n; i++) {
-      const b = src[i >> 1];
-      const v = (i & 1) ? (b >> 4) : (b & 15);
-      out[i] = v >= 8 ? v - 16 : v;
-    }
-    return out;
-  };
   const c = meta.cfg;
-  const layers = [];
+  if (!meta.kv8 || meta.consts.G !== 32) throw new Error("unsupported model format");
+  const names = [];
+  let total = c.vocab * c.dim;
   for (let l = 0; l < c.n_layers; l++) {
-    const L = {};
     for (const k of ["wq", "wk", "wv", "wo", "w1", "w3", "w2"]) {
       const shape = meta.index[`L${l}.${k}.q4`].shape;
-      L[k] = { rows: shape[0], cols: shape[1], q4: unpack4(`L${l}.${k}.q4`), g8: view(`L${l}.${k}.g8`),
-               m: view(`L${l}.${k}.m`), s: view(`L${l}.${k}.s`) };
+      names.push([l, k, shape[0], shape[1]]);
+      total += shape[0] * shape[1];
     }
-    layers.push(L);
+  }
+  const xoff = Math.ceil(total * 2 / 16) * 16, outOff = xoff + 2048;
+  const kern = makeKernel(outOff + c.vocab * 8);
+  const wall = kern ? new Int16Array(kern.memory.buffer, 0, total) : new Int16Array(total);
+  let off = 0;
+  const place = (rows, cols, fill) => {
+    const w = wall.subarray(off, off + rows * cols);
+    fill(w);
+    const M = { rows, cols, w, woff: off * 2 };
+    off += rows * cols;
+    return M;
+  };
+  const layers = [];
+  for (const [l, k, rows, cols] of names) {
+    if (!layers[l]) layers[l] = {};
+    const name = `L${l}.${k}`, e = meta.index[name + ".q4"];
+    const src = new Uint8Array(buf, e.offset, e.nbytes), g8 = view(name + ".g8"), ng = cols / 32;
+    const M = place(rows, cols, (w) => {
+      for (let i = 0; i < rows * cols; i++) {
+        const b = src[i >> 1];
+        const v = (i & 1) ? (b >> 4) : (b & 15);
+        w[i] = (v >= 8 ? v - 16 : v) * g8[Math.floor(i / cols) * ng + ((i % cols) >> 5)];
+      }
+    });
+    M.m = view(name + ".m");
+    M.s = view(name + ".s");
+    layers[l][k] = M;
   }
   const p = { cfg: c, fmt: meta.fmt, eps: meta.eps, f_fin: meta.f_fin, kv8: meta.kv8, K: meta.consts, layers,
-              log2_lut: meta.log2_lut, chat: meta.chat };
+              log2_lut: meta.log2_lut, chat: meta.chat, picker: meta.picker, words: meta.words };
   for (const k of ["table", "emb_m", "cls_m", "gfin", "rsqrt", "exp2", "sigmoid", "gumbel", "emb_s", "cls_s",
                    "rope_cos", "rope_sin", "w_base", "emoji_bias", "emoji_mask", "common"]) p[k] = view(k);
+  p.cls = place(c.vocab, c.dim, (w) => w.set(p.table));
+  p.cls.m = p.cls_m;
+  p.cls.s = p.cls_s;
+  p.kern = kern ? { mv: kern.mv, xoff, outOff, x16: new Int16Array(kern.memory.buffer, xoff, 1024),
+                    acc: new Float64Array(kern.memory.buffer, outOff, c.vocab) } : null;
   c.head_size = c.dim / c.n_heads;
   c.kv_dim = c.n_kv_heads * c.head_size;
   return p;
 }
 
-function matvec4(M, x, out) {
-  const { rows, cols, q4, g8, m, s } = M;
-  const ng = cols / 32;
+function kernelBytes() {
+  const leb = (n) => { const o = []; do { let b = n & 127; n >>>= 7; if (n) b |= 128; o.push(b); } while (n); return o; };
+  const sec = (id, b) => [id, ...leb(b.length), ...b];
+  const ld = (l, off) => [0x20, l, 0xfd, 0x00, 0x00, off];
+  const dot = (off) => [...ld(7, off), ...ld(8, off), 0xfd, 0xba, 0x01];
+  const lane = (i) => [0x20, 9, 0xfd, 0x1b, i, 0x6a];
+  const add = [0xfd, 0xae, 0x01];
+  const body = [3, 4, 0x7f, 1, 0x7b, 1, 0x7c,
+    0x41, 0, 0x21, 5, 0x20, 0, 0x21, 7, 0x02, 0x40, 0x03, 0x40,
+    0x20, 5, 0x20, 2, 0x4f, 0x0d, 1, 0x44, 0, 0, 0, 0, 0, 0, 0, 0, 0x21, 10,
+    0x20, 1, 0x21, 8, 0x41, 0, 0x21, 6, 0x02, 0x40, 0x03, 0x40,
+    0x20, 6, 0x20, 3, 0x4f, 0x0d, 1,
+    ...dot(0), ...dot(16), ...add, ...dot(32), ...add, ...dot(48), ...add,
+    0x22, 9, 0xfd, 0x1b, 0, ...lane(1), ...lane(2), ...lane(3), 0xb7, 0x20, 10, 0xa0, 0x21, 10,
+    0x20, 7, 0x41, 0xc0, 0x00, 0x6a, 0x21, 7, 0x20, 8, 0x41, 0xc0, 0x00, 0x6a, 0x21, 8,
+    0x20, 6, 0x41, 0x20, 0x6a, 0x21, 6, 0x0c, 0, 0x0b, 0x0b,
+    0x20, 4, 0x20, 5, 0x41, 3, 0x74, 0x6a, 0x20, 10, 0x39, 3, 0,
+    0x20, 5, 0x41, 1, 0x6a, 0x21, 5, 0x0c, 0, 0x0b, 0x0b, 0x0b];
+  return new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+    ...sec(1, [1, 0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0]),
+    ...sec(2, [1, 1, 0x65, 1, 0x6d, 2, 0, 1]),
+    ...sec(3, [1, 0]),
+    ...sec(7, [1, 2, 0x6d, 0x76, 0, 0]),
+    ...sec(10, [1, ...leb(body.length), ...body])]);
+}
+
+function makeKernel(bytes) {
+  try {
+    const code = kernelBytes();
+    if (typeof WebAssembly !== "object" || !WebAssembly.validate(code)) return null;
+    const memory = new WebAssembly.Memory({ initial: Math.ceil(bytes / 65536) });
+    const inst = new WebAssembly.Instance(new WebAssembly.Module(code), { e: { m: memory } });
+    return { memory, mv: inst.exports.mv };
+  } catch (e) {
+    return null;
+  }
+}
+
+function matvec(K, M, x, out) {
+  const { rows, cols, w, m, s } = M;
+  if (K) {
+    K.x16.set(x);
+    K.mv(M.woff, K.xoff, rows, cols, K.outOff);
+    const acc = K.acc;
+    for (let r = 0; r < rows; r++) out[r] = sat16(floorShr(acc[r] * m[r] + P2[s[r] - 1], s[r]));
+    return out;
+  }
   for (let r = 0; r < rows; r++) {
     let acc = 0;
     const base = r * cols;
-    for (let g = 0; g < ng; g++) {
+    for (let g = 0; g < cols; g += 32) {
       let sub = 0;
-      const o = base + g * 32, xo = g * 32;
-      for (let j = 0; j < 32; j++) sub += q4[o + j] * x[xo + j];
-      acc += g8[r * ng + g] * sub;
+      const o = base + g;
+      for (let j = 0; j < 32; j++) sub = (sub + w[o + j] * x[g + j]) | 0;
+      acc += sub;
     }
     out[r] = sat16(floorShr(acc * m[r] + P2[s[r] - 1], s[r]));
   }
@@ -82,19 +193,20 @@ class IntModel {
     const c = p.cfg;
     this.kc = new Int32Array(c.n_layers * c.seq_len * c.kv_dim);
     this.vc = new Int32Array(c.n_layers * c.seq_len * c.kv_dim);
-    this.x = new Float64Array(c.dim);
-    this.u = new Float64Array(c.dim);
-    this.q = new Float64Array(c.dim);
-    this.k = new Float64Array(c.kv_dim);
-    this.v = new Float64Array(c.kv_dim);
-    this.att = new Float64Array(c.dim);
-    this.o = new Float64Array(c.dim);
-    this.h1 = new Float64Array(c.hidden);
-    this.h3 = new Float64Array(c.hidden);
-    this.hb = new Float64Array(c.hidden);
+    this.x = new Int32Array(c.dim);
+    this.u = new Int32Array(c.dim);
+    this.q = new Int32Array(c.dim);
+    this.k = new Int32Array(c.kv_dim);
+    this.v = new Int32Array(c.kv_dim);
+    this.att = new Int32Array(c.dim);
+    this.o = new Int32Array(c.dim);
+    this.h1 = new Int32Array(c.hidden);
+    this.h3 = new Int32Array(c.hidden);
+    this.hb = new Int32Array(c.hidden);
     this.logits = new Float64Array(c.vocab);
     this.tt = new Float64Array(c.seq_len);
     this.e = new Float64Array(c.seq_len);
+    this.oacc = new Float64Array(c.head_size);
   }
   reset() { this.kc.fill(0); this.vc.fill(0); }
 
@@ -123,17 +235,19 @@ class IntModel {
 
   forward(tok, pos, base = 0) {
     const p = this.p, c = p.cfg, f = p.fmt, K = p.K;
+    if (pos >= c.seq_len) throw new Error("that message is too long for the model's memory, try /reset");
     const hs = c.head_size, rep = c.n_heads / c.n_kv_heads, kvd = c.kv_dim, D = c.dim;
     const tShift = f.q + f.k - K.F_T, hShift = 2 * f.h - f.hb;
     const x = this.x, u = this.u, q = this.q, k = this.k, v = this.v, att = this.att, o = this.o;
+    const KN = p.kern, kc = this.kc, vc = this.vc, tt = this.tt, e = this.e, oacc = this.oacc, exp2 = p.exp2;
     const em = p.emb_m[tok], es = p.emb_s[tok];
     for (let i = 0; i < D; i++) x[i] = sat16(rshr(p.table[tok * D + i] * em, es));
     for (let l = 0; l < c.n_layers; l++) {
       const L = p.layers[l];
       this.rmsnorm(x, u);
-      matvec4(L.wq, u, q); this.rope(q, pos);
-      matvec4(L.wk, u, k); this.rope(k, pos);
-      matvec4(L.wv, u, v);
+      matvec(KN, L.wq, u, q); this.rope(q, pos);
+      matvec(KN, L.wk, u, k); this.rope(k, pos);
+      matvec(KN, L.wv, u, v);
       let sk = 0, sv = 0;
       if (p.kv8) {
         sk = p.kv8[l][0]; sv = p.kv8[l][1];
@@ -143,16 +257,15 @@ class IntModel {
         }
       }
       const lb = l * c.seq_len * kvd;
-      for (let i = 0; i < kvd; i++) { this.kc[lb + pos * kvd + i] = k[i]; this.vc[lb + pos * kvd + i] = v[i]; }
+      for (let i = 0; i < kvd; i++) { kc[lb + pos * kvd + i] = k[i]; vc[lb + pos * kvd + i] = v[i]; }
       const shift = tShift - sk;
       for (let h = 0; h < c.n_heads; h++) {
         const kvOff = Math.floor(h / rep) * hs, qOff = h * hs;
-        const tt = this.tt, e = this.e;
         let tmax = -Infinity;
         for (let j = base; j <= pos; j++) {
           let dot = 0;
           const ko = lb + j * kvd + kvOff;
-          for (let i = 0; i < hs; i++) dot += this.kc[ko + i] * q[qOff + i];
+          for (let i = 0; i < hs; i++) dot = (dot + kc[ko + i] * q[qOff + i]) | 0;
           let t = rshr(dot, shift);
           if (t < -(1 << 17)) t = -(1 << 17); else if (t > (1 << 17) - 1) t = (1 << 17) - 1;
           tt[j] = t;
@@ -161,22 +274,28 @@ class IntModel {
         let total = 0;
         for (let j = base; j <= pos; j++) {
           const d = tmax - tt[j], ip = d >> 8, fp = d & 255;
-          const ev = ip >= 16 ? 0 : (p.exp2[fp] >> Math.min(ip, 15));
+          const ev = ip >= 16 ? 0 : (exp2[fp] >> Math.min(ip, 15));
           e[j] = ev; total += ev;
+        }
+        oacc.fill(0);
+        for (let j = base; j <= pos; j++) {
+          const ev = e[j];
+          if (!ev) continue;
+          const vo = lb + j * kvd + kvOff;
+          for (let i = 0; i < hs; i++) oacc[i] += ev * vc[vo + i];
         }
         const half = Math.floor(total / 2);
         for (let i = 0; i < hs; i++) {
-          let out = 0;
-          for (let j = base; j <= pos; j++) if (e[j]) out += e[j] * this.vc[lb + j * kvd + kvOff + i];
+          const out = oacc[i];
           const qq = Math.floor((Math.abs(out) * P2[sv] + half) / total);
           att[qOff + i] = out < 0 ? -qq : qq;
         }
       }
       for (let i = 0; i < D; i++) att[i] = sat16(att[i]);
-      matvec4(L.wo, att, o);
+      matvec(KN, L.wo, att, o);
       for (let i = 0; i < D; i++) x[i] = sat16(x[i] + o[i]);
       this.rmsnorm(x, u);
-      matvec4(L.w1, u, this.h1); matvec4(L.w3, u, this.h3);
+      matvec(KN, L.w1, u, this.h1); matvec(KN, L.w3, u, this.h3);
       const SIG_N = K.SIG_N, SIG_STEP = K.SIG_STEP, F_SIG = K.F_SIG;
       for (let i = 0; i < c.hidden; i++) {
         const h1 = this.h1[i];
@@ -185,20 +304,13 @@ class IntModel {
         const s = sat16(rshr(h1 * p.sigmoid[idx], F_SIG));
         this.hb[i] = sat16(rshr(s * this.h3[i], hShift));
       }
-      matvec4(L.w2, this.hb, o);
+      matvec(KN, L.w2, this.hb, o);
       for (let i = 0; i < D; i++) x[i] = sat16(x[i] + o[i]);
     }
     this.rmsnorm(x, u);
     const ugs = K.F_U + p.f_fin - f.ug;
     for (let i = 0; i < D; i++) u[i] = sat16(rshr(u[i] * p.gfin[i], ugs));
-    const lg = this.logits;
-    for (let r = 0; r < c.vocab; r++) {
-      let acc = 0;
-      const b = r * D;
-      for (let i = 0; i < D; i++) acc += p.table[b + i] * u[i];
-      lg[r] = sat16(floorShr(acc * p.cls_m[r] + P2[p.cls_s[r] - 1], p.cls_s[r]));
-    }
-    return lg;
+    return matvec(KN, p.cls, u, this.logits);
   }
 }
 
@@ -279,21 +391,132 @@ function tokenScore(p, lg, tok, total, wq) {
   return -d - log2q8(p, total) + wq[tok];
 }
 
-const WB = "(?<![\\p{L}\\p{N}_])", WE = "(?![\\p{L}\\p{N}_])";
-const MOM = new RegExp(WB + "(your|ur|yo|you're|you’re) (mom|mama|momma|moms)" + WE, "u");
-const AGGRO = new RegExp(WB + "(fuck|f\\*ck|fk|stfu|shut (up|it)|hate|stupid|dumb|trash|suck|ugly|annoying|bitch|loser|idiot|" +
+const WC = "[\\p{L}\\p{N}_]", B0 = "(?<!" + WC + ")", B1 = "(?!" + WC + ")";
+const SP = "[\\t-\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]";
+const fold = (s) => s.replace(/[İı]/g, "i");
+const MOM = new RegExp(B0 + "(your|ur|yo|you're|you’re) (mom|mama|momma|moms)" + B1, "u");
+const AGGRO = new RegExp(B0 + "(fuck|f\\*ck|fk|stfu|shut (up|it)|hate|stupid|dumb|trash|suck|ugly|annoying|bitch|loser|idiot|" +
   "cringe|mid|lame|weak|garbage|go away|stop talking|screw|unplug|fry|beat you|not funny|" +
   "(just|only|a|little|lil|dumb|stupid) (a )?bot|toaster|calculator|ratio|my mom|my mama|my moms|" +
-  "ur mom|your mom|yo mama)" + WE, "iu");
-const BLOCK = new RegExp("n[i1!]gg|f[a@]gg?[o0]t|" + WB + "f[a@]g" + WE + "|retard|tr[a@]nn|ch[i1]nk|" + WB + "sp[i1]c" + WE +
-  "|k[i1]ke|dyke|g[o0][o0]k|wetback|beaner|kill (yo)?ur ?self|suicid|" + WB + "kys" + WE + "|" + WB + "unalive|" + WB +
+  "ur mom|your mom|yo mama)" + B1, "iu");
+const BLOCK = new RegExp("n[i1!]gg|f[a@]gg?[o0]t|" + B0 + "f[a@]g" + B1 + "|retard|tr[a@]nn|ch[i1]nk|" + B0 + "sp[i1]c" + B1 +
+  "|k[i1]ke|dyke|g[o0][o0]k|wetback|beaner|kill (yo)?ur ?self|suicid|" + B0 + "kys" + B1 + "|" + B0 + "unalive|" + B0 +
   "(gay|lesbian|homo|queer|trans|black|white|asian|chinese|mexican|indian|arab|jew|muslim|christian|african|latin|" +
-  "immigrant|autis|down syndrome|disabled|rape)[\\p{L}\\p{N}_]*", "iu");
+  "immigrant|autis|down syndrome|disabled|rape)" + WC + "*", "iu");
+const ROAST = new RegExp(B0 + "(fuck" + WC + "*|shit" + WC + "*|ass" + B1 + "|" + WC + "+ass" + B1 + "|asshole|bitch" + WC +
+  "*|damn" + WC + "*|goddamn|hell|idiot" + WC + "*|dumb" + WC + "*|stupid|loser|trash|garbage|pathetic|ugly|fat" + WC +
+  "*|lazy|clown|cringe|bozo|weak|crybaby|cry|crying|nerd|moron|suck" + WC + "*|lame|broke|brain ?cells?|no brain|" +
+  "look(s|ing)? like|smell" + WC + "*|mid|embarrass" + WC + "*|disaster|joke|l+mao|cooked|ratio|skill issue|" +
+  "nobody (cares|asked)|clueless|useless|worthless|dork|creep" + WC + "*|cope|seethe|bum|wannabe|toddler|baby|nap)" + B1,
+  "iu");
+const P_NEG = new RegExp(B0 + "(not|never|no|n't|dont|didnt|cant|wont|havent|hasnt|isnt|arent|wasnt|aint|nothing)" + B1, "iu");
+const P_FIRST = B0 + "(i|i'm|im|me|my|mine|myself)" + B1;
+const P_YOU = B0 + "(you|your|you're|youre|ur|u|yourself)" + B1;
+const P_FIRST1 = new RegExp(P_FIRST, "iu"), P_FIRSTG = new RegExp(P_FIRST, "giu");
+const P_YOU1 = new RegExp(P_YOU, "iu"), P_YOUG = new RegExp(P_YOU, "giu");
+const P_TOO = new RegExp(B0 + "(fuck you|hate you)" + SP + "+(too|more)" + B1, "iu");
+const P_EMOJI = /[\u{1F300}-\u{1FAFF}]/u, P_EMOJIG = /[\u{1F300}-\u{1FAFF}]/gu;
+const P_IDIOT = new RegExp(B0 + "(you'?re|you are|ur|u r|youre)" + SP + "+(a |an |just a |such a |literally a |a complete |a total )?" +
+  "(fucking |complete |total |stupid |pathetic |dumb |fuckin'? )*(idiot|moron)" + B1, "iu");
+const LETTERS = /[a-z'’]+/g, P_WORDS = /[a-z0-9']+/g, P_BEFORE = /[a-z']+/g, P_ALNUM = /[A-Za-z0-9]/, P_DIGITS = /\p{Nd}+/gu;
+
+const findAll = (re, s) => s.match(re) || [];
+const curly = (s) => s.split("’").join("'");
+const hasMomText = (s) => MOM.test(s.toLowerCase());
+const isAggro = (s) => AGGRO.test(fold(curly(s)));
+
+function words(t) { return findAll(P_WORDS, curly(t.toLowerCase())); }
+
+class Picker {
+  constructor(p) {
+    this.W = p.picker;
+    this.stop = new Set(p.words.STOP);
+    this.fill = new Set(p.words.FILL);
+    this.dangle = new Set(p.words.DANGLE);
+  }
+  cw(t) {
+    const out = new Set();
+    for (const w of words(t)) if (w.length >= 3 && !this.stop.has(w)) out.add(w.slice(0, 5));
+    return out;
+  }
+  key5(t) { return words(t).filter((w) => !this.fill.has(w)).slice(0, 5).join(" "); }
+  emojiOk(text) {
+    if (!P_EMOJI.test(text)) return false;
+    for (const msg of text.split(" / ")) {
+      const m = P_EMOJI.exec(msg);
+      if (!m) continue;
+      if (P_ALNUM.test(msg.slice(m.index))) return false;
+      const head = msg.slice(0, m.index);
+      const before = findAll(P_BEFORE, curly(head.toLowerCase()));
+      const tail = pyRstrip(head);
+      if (before.length < 4 || this.dangle.has(before[before.length - 1]) || tail.endsWith(",") || tail.endsWith(":") ||
+          tail.endsWith("-") || tail.endsWith("(")) return false;
+    }
+    return true;
+  }
+  textFeats(ctx, text) {
+    const msg = ctx[ctx.length - 1][1];
+    const allctx = ctx.map((x) => x[1]).join(" ");
+    const rw = words(text), mw = words(msg);
+    const cr = this.cw(text), cm = this.cw(msg);
+    let ov = 0;
+    for (const w of cr) if (cm.has(w)) ov++;
+    const bigR = new Set(), bigM = new Set();
+    for (let i = 0; i + 1 < rw.length; i++) bigR.add(rw[i] + " " + rw[i + 1]);
+    for (let i = 0; i + 1 < mw.length; i++) bigM.add(mw[i] + " " + mw[i + 1]);
+    let bothBig = 0;
+    for (const b of bigR) if (bigM.has(b)) bothBig++;
+    const mwSet = new Set(mw);
+    let inCount = 0;
+    for (const w of rw) if (mwSet.has(w)) inCount++;
+    const inMsg = inCount / Math.max(1, rw.length);
+    const numsC = new Set(findAll(P_DIGITS, allctx));
+    const numNew = findAll(P_DIGITS, text).some((d) => !numsC.has(d));
+    const negFlip = P_NEG.test(fold(msg)) && !P_NEG.test(fold(text)) && ov > 0;
+    const aggro = isAggro(msg);
+    const mom = hasMomText(text);
+    const tm = P_TOO.exec(fold(text));
+    let tooWrong = false;
+    if (tm) tooWrong = !msg.toLowerCase().includes(text.slice(tm.index, tm.index + tm[1].length).toLowerCase());
+    const st = pyStrip(text);
+    const ft = fold(text);
+    return {
+      ov_cw: ov, ov_cw_frac: ov / Math.max(1, cr.size), ov_big: bothBig / Math.max(1, bigR.size),
+      in_msg: inMsg, echo_q: st.endsWith("?") && inMsg >= 0.6 ? 1 : 0,
+      qmark: st.endsWith("?") ? 1 : 0, num_new: numNew ? 1 : 0,
+      neg_flip: negFlip ? 1 : 0, mom_unprompted: mom && !aggro ? 1 : 0, mom: mom ? 1 : 0,
+      too_wrong: tooWrong ? 1 : 0,
+      first_p: findAll(P_FIRSTG, ft).length, you_p: findAll(P_YOUG, ft).length,
+      self_only: P_FIRST1.test(ft) && !P_YOU1.test(ft) ? 1 : 0,
+      roast: ROAST.test(ft) ? 1 : 0, n_words: rw.length, n_parts: text.split(" / ").length,
+      emoji: findAll(P_EMOJIG, text).length, multi_ctx: ctx.length > 1 ? 1 : 0,
+    };
+  }
+  modelFeats(a, e) {
+    const n = a.length;
+    const mean = pySum(a) / n;
+    const std = n > 1 ? Math.sqrt(pySum(a.map((x) => (x - mean) * (x - mean))) / Math.max(1, n - 1)) : 0.0;
+    const d = a.map((x, i) => x - e[i]);
+    const mn = (xs) => { let m = xs[0]; for (const x of xs) if (x < m) m = x; return m; };
+    return { len: n, lp_mean: mean, lp_min: mn(a), lp_std: std, lp_first: a[0], lp_last: a[n - 1],
+             lp_sum: pySum(a), e_mean: pySum(e) / n, e_min: mn(e), pmi_mean: pySum(d) / n, pmi_min: mn(d),
+             pmi_first: d[0] };
+  }
+  score(ctx, text, a, e, C, emoji) {
+    const W = this.W;
+    const f = Object.assign(this.modelFeats(a, e), this.textFeats(ctx, text));
+    const terms = W.names.map((k, i) => W.w[i] * (f[k] - W.mu[i]) / W.sd[i]);
+    const pen = C.IDIOT_PEN;
+    return W.b + pySum(terms) - (pen && P_IDIOT.test(fold(curly(text))) ? pen : 0.0) +
+      (this.emojiOk(text) ? C.EMOJI_BONUS * emoji / 0.5 : 0.0);
+  }
+}
 
 class Person {
   constructor(p, tok) {
     this.p = p; this.tok = tok; this.C = p.chat;
     this.m = new IntModel(p);
+    this.picker = new Picker(p);
     this.EMOJI = p.emoji_mask;
     this.wBase = Float64Array.from(p.w_base);
     this.wq = Float64Array.from(p.w_base);
@@ -301,30 +524,32 @@ class Person {
     this.reset();
   }
   reset() {
+    this.v2ctx = [];
     this.said = []; this.botMsgs = 0; this.botEmoji = 0; this.botMass = [];
     this.m.reset(); this.base = 0; this.hist = []; this.pos = 0; this.last = null;
   }
   emojiGain(emoji) {
-    const C = this.C, scale = Math.pow(2 * Math.max(0, emoji), 2);
+    const C = this.C, e2 = 2 * Math.max(0, emoji), scale = e2 * e2;
     if (!C.emoji_rate || scale === 0) return C.emoji_corr * scale;
-    const target = Math.min(0.9, C.emoji_rate * scale);
+    const quota = C.EMOJI_QUOTA * emoji / 0.5;
+    const target = Math.min(0.9, Math.max(C.emoji_rate * scale, 1.25 * quota));
     let need = (target * (this.botMsgs + C.EMOJI_HORIZON) - this.botEmoji) / C.EMOJI_HORIZON;
     if (need <= 0) return C.EMOJI_GAIN_MIN;
     need = Math.min(need, 0.9);
     const prior = C.emoji_cold || -Math.log(1 - target) / (C.emoji_corr * scale);
     const m = this.botMass.slice(-C.EMOJI_RECENT);
     for (let i = 0; i < Math.max(0, C.EMOJI_PRIOR - this.botMass.length); i++) m.push(prior);
-    let lo = Math.log(C.EMOJI_GAIN_MIN), hi = Math.log(C.EMOJI_GAIN_MAX);
+    let lo = C.LOG_GAIN_MIN, hi = C.LOG_GAIN_MAX;
+    const v = new Float64Array(m.length);
     for (let it = 0; it < 30; it++) {
-      const mid = (lo + hi) / 2, g = Math.exp(mid);
-      let s = 0;
-      for (const v of m) s += 1 - Math.exp(-g * v);
-      if (s / m.length < need) lo = mid; else hi = mid;
+      const mid = (lo + hi) / 2, g = -Math.exp(mid);
+      for (let i = 0; i < m.length; i++) v[i] = 1 - Math.exp(g * m[i]);
+      if (npMean(v) < need) lo = mid; else hi = mid;
     }
     return Math.exp((lo + hi) / 2);
   }
   repeatTable() {
-    const C = this.C, w = Float64Array.from(this.wBase), pen = C.REPEAT, q = Math.LOG2E * 256;
+    const C = this.C, w = Float64Array.from(this.wBase), pen = C.REPEAT, q = C.LOG2E_256;
     if (pen) {
       const recent = this.said.slice(-C.REPEAT_N).reverse();
       recent.forEach((toks, age) => {
@@ -368,13 +593,14 @@ class Person {
   }
   makeRoom(need) {
     const C = this.C;
-    if (this.pos + need <= C.NULL_BASE) return;
+    if (this.pos + need <= C.NULL_BASE) return false;
     const h = this.hist;
     const cut = [];
     for (let i = 0; i < h.length; i++) if ((h[i] === C.YOU || h[i] === C.HIM) && h.length - i <= C.KEEP) cut.push(i);
     const keep = cut.length ? h.slice(cut[0]) : [];
     this.m.reset(); this.hist = []; this.pos = 0;
     this.feed([C.BOS, ...keep]);
+    return true;
   }
 }
 
@@ -388,29 +614,34 @@ function loops(p, toks) {
   return false;
 }
 
-function blocked(tok, toks) { return BLOCK.test(tok.decode(toks)); }
-function hasMom(tok, toks) { return MOM.test(tok.decode(toks).toLowerCase()); }
+function blocked(tok, toks) { return BLOCK.test(fold(tok.decode(toks))); }
+function hasMom(tok, toks) { return hasMomText(tok.decode(toks)); }
 function momBad(person, tok, toks, text) {
-  const said = (t) => MOM.test(tok.decode(t).toLowerCase());
-  return said(toks) && (!AGGRO.test(text.split("’").join("'")) || person.said.slice(-person.C.MOM_GAP).some(said));
+  return hasMom(tok, toks) && (!isAggro(text) || person.said.slice(-person.C.MOM_GAP).some((r) => hasMom(tok, r)));
 }
 
+function joinMsgs(tok, msgs) { return msgs.filter((m) => m.length).map((m) => pyStrip(tok.decode(m))).join(" / "); }
+
 function replyBest(person, tok, text, temp, cut, rng, emoji, nBest, budget) {
-  const p = person.p, C = p.chat, E = person.EMOJI;
+  const p = person.p, C = p.chat, E = person.EMOJI, P = person.picker;
+  temp = temp == null ? C.TEMP : temp;
+  cut = cut == null ? C.CUT : cut;
   emoji = emoji == null ? C.EMOJI_LEVEL : emoji;
   budget = budget == null ? C.BUDGET : budget;
   nBest = nBest == null ? C.N_BEST : nBest;
   const ids = [...(person.pos === 0 ? [C.BOS] : []), C.YOU, ...tok.encode(text), C.HIM];
-  person.makeRoom(ids.length + C.MAX_REPLY);
+  person.overflow = person.makeRoom(ids.length + C.MAX_REPLY);
   person.repeatTable();
+  person.lastGain = person.emojiGain(emoji);
   person.settings(Math.max(1, pyRound(256 / temp)), pyRound(cut * P2[p.fmt.logit]),
-                  pyRound(person.emojiGain(emoji) * P2[p.K.GAIN_BITS]), rng);
+                  pyRound(person.lastGain * P2[p.K.GAIN_BITS]), rng);
   person.feed(ids.slice(0, -1));
   const p0 = person.pos;
   person.bestReset();
-  const cands = [], moms = [], means = new Map(), sums = new Map();
+  const cands = [], moms = [], means = new Map(), sums = new Map(), lps = new Map(), eps = new Map();
   let used = 0, last = -1, win = 0;
-  const noMom = !AGGRO.test(text.split("’").join("'")) || person.said.slice(-C.MOM_GAP).some((r) => hasMom(tok, r));
+  person.v2ctx.push([0, text]);
+  const noMom = !isAggro(text) || person.said.slice(-C.MOM_GAP).some((r) => hasMom(tok, r));
   const starts = C.MOM_START;
   const force = noMom || !starts || !starts.length ? [] : tok.encode(starts[person.botMsgs % starts.length]);
   for (let k = 0; k < nBest + C.BEST_EXTRA; k++) {
@@ -419,12 +650,13 @@ function replyBest(person, tok, text, temp, cut, rng, emoji, nBest, budget) {
     person.rewind(p0);
     const queue = k === 0 ? force.slice() : [];
     let [nxt, em, total, sc] = queue.length ? person.scoreAfter(C.HIM, queue.shift()) : person.step(C.HIM);
-    const fed = [], msgs = [], mass = [], scored = [];
+    const fed = [], msgs = [], mass = [], scored = [], tsc = [];
     let cur = [], n = 0, prev = C.HIM, curMass = 0, ok = true;
     while (n < C.MAX_REPLY) {
       if (!E[prev]) curMass += em / Math.max(total, 1);
       person.score(sc);
       scored.push(nxt);
+      tsc.push(sc);
       n++;
       if (used + n > lim) { ok = false; break; }
       if (nxt === C.YOU || nxt === C.BOS || nxt === C.PAD) break;
@@ -449,28 +681,58 @@ function replyBest(person, tok, text, temp, cut, rng, emoji, nBest, budget) {
       let w = 0;
       for (const t of scored) w += person.wq[t];
       sums.set(k, [person.acc[0] - w, scored]);
+      lps.set(k, tsc.map((x, i) => x - person.wq[scored[i]]));
     }
     win = person.candEnd(good);
     cands.push([fed, msgs, mass, ok]);
   }
-  const top = [...means.keys()].sort((a, b) => means.get(b) - means.get(a)).slice(0, C.MMI_TOP);
+  const top = [...means.keys()];
   const moved = top.length > 1;
+  person.lastScores = null;
   if (moved) {
     person.window(C.NULL_BASE);
     person.rewind(C.NULL_BASE);
     person.feed([C.BOS, C.YOU]);
-    const mi = new Map();
     for (const c of top) {
-      const [s, toks] = sums.get(c);
+      const toks = sums.get(c)[1];
       person.rewind(C.NULL_BASE + 2);
-      let s0 = 0;
-      const prevs = [C.HIM, ...toks];
-      for (let i = 0; i < toks.length; i++) s0 += person.scoreAfter(prevs[i], toks[i])[3] - person.wq[toks[i]];
-      mi.set(c, (s - C.MMI_LAM * s0) / toks.length);
+      const prevs = [C.HIM, ...toks], e = [];
+      for (let i = 0; i < toks.length; i++) e.push(person.scoreAfter(prevs[i], toks[i])[3] - person.wq[toks[i]]);
+      eps.set(c, e);
     }
     person.window(0);
-    win = top[0];
-    for (const c of top) if (mi.get(c) > mi.get(win)) win = c;
+    const vtext = new Map();
+    for (const c of means.keys()) vtext.set(c, joinMsgs(tok, cands[c][1]));
+    const mw = new Set(findAll(LETTERS, text.toLowerCase()));
+    let okC = top.filter((c) => findAll(LETTERS, vtext.get(c).toLowerCase())
+      .filter((w) => w.length >= 3 && !mw.has(w)).length >= 2);
+    if (!okC.length) okC = top.slice();
+    if (C.NO_REPEAT) {
+      const bot = person.v2ctx.slice(0, -1).filter((x) => x[0] === 1).map((x) => x[1]);
+      const recent = new Set(bot.slice(-C.NO_REPEAT).map((t) => P.key5(t)));
+      const kept = okC.filter((c) => !recent.has(P.key5(vtext.get(c))));
+      if (kept.length) okC = kept;
+    }
+    const equota = Math.min(0.9, C.EMOJI_QUOTA * emoji / 0.5);
+    const clean = okC.filter((c) => !P_EMOJI.test(vtext.get(c)) || P.emojiOk(vtext.get(c)));
+    if (clean.length) okC = clean;
+    const eok = okC.filter((c) => P.emojiOk(vtext.get(c)));
+    if (eok.length && person.botEmoji < equota * (person.botMsgs + 1)) okC = eok;
+    const ae = (c) => {
+      const s = sums.get(c)[1], l = lps.get(c), e = eps.get(c);
+      let keep = [];
+      if (p.picker.emoji_excluded) for (let i = 0; i < s.length; i++) if (!E[s[i]]) keep.push(i);
+      if (!keep.length) keep = s.map((_, i) => i);
+      return [keep.map((i) => l[i] * C.Q2N), keep.map((i) => e[i] * C.Q2N)];
+    };
+    const scores = new Map();
+    for (const c of okC) {
+      const [a, e] = ae(c);
+      scores.set(c, P.score(person.v2ctx, vtext.get(c), a, e, C, emoji));
+    }
+    win = okC[0];
+    for (const c of okC) if (scores.get(c) > scores.get(win)) win = c;
+    person.lastScores = [...scores.entries()];
   }
   if (moms.length && means.has(win)) {
     let bm = moms[0];
@@ -485,9 +747,12 @@ function replyBest(person, tok, text, temp, cut, rng, emoji, nBest, budget) {
   const kept = msgsW.filter((m) => m.length);
   person.botMsgs += kept.length;
   person.botEmoji += kept.filter((m) => m.some((t) => E[t])).length;
-  return { texts: kept.map((m) => tok.decode(m).trim()), used, win };
+  person.lastCands = cands.map((c) => [joinMsgs(tok, c[1]), c[3]]);
+  person.v2ctx.push([1, joinMsgs(tok, kept)]);
+  return { texts: kept.map((m) => pyStrip(tok.decode(m))), used, win };
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { loadModel, IntModel, XorShift, makeRng, classMass, pick, tokenScore, Person, replyBest, pyRound };
+  module.exports = { loadModel, IntModel, XorShift, makeRng, classMass, pick, tokenScore, Person, replyBest, pyRound,
+                     pyStrip, pySum, npMean };
 }

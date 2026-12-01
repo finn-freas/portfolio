@@ -53,9 +53,8 @@ onmessage = async (ev) => {
   } else if (msg.type === "say") {
     const t0 = performance.now();
     try {
-      const C = model.chat;
-      const out = replyBest(person, tok, msg.text, C.TEMP, C.CUT, rng, null, null, null);
-      const texts = out.texts.map((t) => t.split("�").join("").trim()).filter(Boolean);
+      const out = replyBest(person, tok, pyStrip(msg.text), null, null, rng, null, null, null);
+      const texts = out.texts.map((t) => pyStrip(t.split("�").join(""))).filter(Boolean);
       postMessage({ type: "reply", texts: texts.length ? texts : ["..."], ms: performance.now() - t0, tokens: out.used });
     } catch (e) {
       postMessage({ type: "error", message: String(e && e.message || e) });
