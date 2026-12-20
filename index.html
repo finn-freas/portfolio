@@ -357,6 +357,25 @@ section + section { margin-top: 56px; }
       <div class="exp">
       <div class="entry">
         <div class="entry-header">
+          <div class="entry-title"><h3>Open Source Contributor</h3><span class="entry-org">nextpnr, Yosys and cocotb</span></div>
+          <span class="entry-date">Nov 2026 – Present</span>
+        </div>
+        <p class="project-desc">I contribute to the open-source FPGA tools I use to build my own projects. I find bugs, report them, and fix them.</p>
+        <ul class="entry-list">
+          <li>Merged: fixed a race condition in nextpnr's static placer that could make the same seed give a different placement (<a href="https://github.com/YosysHQ/nextpnr/pull/2007" target="_blank" rel="noopener">nextpnr #2007</a>).</li>
+          <li>Merged: made nextpnr's static placer give an error when a cell cannot be placed, instead of crashing (<a href="https://github.com/YosysHQ/nextpnr/pull/2021" target="_blank" rel="noopener">nextpnr #2021</a>, from my issue <a href="https://github.com/YosysHQ/nextpnr/issues/2005" target="_blank" rel="noopener">#2005</a>).</li>
+          <li>Merged: stopped Yosys from putting a wrapping add or subtract into the Xilinx DSP pre-adder (<a href="https://github.com/YosysHQ/yosys/pull/6683" target="_blank" rel="noopener">Yosys #6683</a>).</li>
+          <li>Merged: fixed unpickling of cocotb's <code>Logic</code> and <code>Bit</code> values, which broke <code>record_property</code> in the pytest plugin (<a href="https://github.com/cocotb/cocotb/pull/5982" target="_blank" rel="noopener">cocotb #5982</a>, from my issue <a href="https://github.com/cocotb/cocotb/issues/5981" target="_blank" rel="noopener">#5981</a>).</li>
+          <li>In review: stop nextpnr's static placer from looping forever when it legalises a long DSP cascade (<a href="https://github.com/YosysHQ/nextpnr/pull/2022" target="_blank" rel="noopener">nextpnr #2022</a>).</li>
+          <li>In review: let Xilinx DSP cascades step over the HCLK and BRKH rows in nextpnr (<a href="https://github.com/YosysHQ/nextpnr/pull/2023" target="_blank" rel="noopener">nextpnr #2023</a>).</li>
+          <li>In review: keep Yosys from using the DSP pre-adder when its register has other users (<a href="https://github.com/YosysHQ/yosys/pull/6697" target="_blank" rel="noopener">Yosys #6697</a>).</li>
+          <li>Open issue: nextpnr's static placer hangs on a Xilinx DSP cascade longer than 10 DSPs (<a href="https://github.com/YosysHQ/nextpnr/issues/2006" target="_blank" rel="noopener">nextpnr #2006</a>).</li>
+          <li>Open issue: cocotb's GHDL runner fails when the test directory is not the build directory (<a href="https://github.com/cocotb/cocotb/issues/5990" target="_blank" rel="noopener">cocotb #5990</a>).</li>
+        </ul>
+        <div class="tech"><span class="pill">C++</span><span class="pill">Python</span><span class="pill">nextpnr</span><span class="pill">Yosys</span><span class="pill">cocotb</span></div>
+      </div>
+      <div class="entry">
+        <div class="entry-header">
           <div class="entry-title"><h3>Firmware Programmer</h3><span class="entry-org">Northeastern Electric Racing (Formula SAE)</span></div>
           <span class="entry-date">Aug 2026 – Present<small>Boston, MA</small></span>
         </div>
