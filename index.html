@@ -324,7 +324,7 @@ section + section { margin-top: 56px; }
             <li>If you chained more than 10 DSPs together on a Xilinx chip, nextpnr couldn't place them. Now it can (<a href="https://github.com/YosysHQ/nextpnr/pull/2023" target="_blank" rel="noopener">nextpnr #2023</a>, from my issue <a href="https://github.com/YosysHQ/nextpnr/issues/2006" target="_blank" rel="noopener">#2006</a>).</li>
             <li>Some shift registers on Xilinx chips were starting up with the wrong bits in nextpnr, so I fixed that (<a href="https://github.com/YosysHQ/nextpnr/pull/2031" target="_blank" rel="noopener">nextpnr #2031</a>).</li>
             <li>Stopped Yosys from putting a wrapping add or subtract into the Xilinx DSP pre-adder (<a href="https://github.com/YosysHQ/yosys/pull/6683" target="_blank" rel="noopener">Yosys #6683</a>).</li>
-            <li>Yosys could break your design without telling you if a register going into a Xilinx DSP was also used somewhere else. It doesn't anymore (<a href="https://github.com/YosysHQ/yosys/pull/6697" target="_blank" rel="noopener">Yosys #6697</a>).</li>
+            <li>Yosys could break your design without telling you if a register going into a Xilinx DSP was also used somewhere else (<a href="https://github.com/YosysHQ/yosys/pull/6697" target="_blank" rel="noopener">Yosys #6697</a>).</li>
             <li>Fixed unpickling of cocotb's Logic and Bit values, which broke recording extra test info in its pytest plugin (<a href="https://github.com/cocotb/cocotb/pull/5982" target="_blank" rel="noopener">cocotb #5982</a>, from my issue <a href="https://github.com/cocotb/cocotb/issues/5981" target="_blank" rel="noopener">#5981</a>).</li>
           </ul>
           <div class="foot">
