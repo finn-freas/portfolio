@@ -326,6 +326,7 @@ section + section { margin-top: 56px; }
             <li>Stopped Yosys from putting a wrapping add or subtract into the Xilinx DSP pre-adder (<a href="https://github.com/YosysHQ/yosys/pull/6683" target="_blank" rel="noopener">Yosys #6683</a>).</li>
             <li>Yosys could break your design without telling you if a register going into a Xilinx DSP was also used somewhere else (<a href="https://github.com/YosysHQ/yosys/pull/6697" target="_blank" rel="noopener">Yosys #6697</a>).</li>
             <li>Fixed unpickling of cocotb's Logic and Bit values, which broke recording extra test info in its pytest plugin (<a href="https://github.com/cocotb/cocotb/pull/5982" target="_blank" rel="noopener">cocotb #5982</a>, from my issue <a href="https://github.com/cocotb/cocotb/issues/5981" target="_blank" rel="noopener">#5981</a>).</li>
+            <li>cocotb's GHDL runner failed if you ran your tests in a different folder than you built in (<a href="https://github.com/cocotb/cocotb/pull/6000" target="_blank" rel="noopener">cocotb #6000</a>).</li>
           </ul>
           <div class="foot">
             <div class="tech"><span class="pill">C++</span><span class="pill">Python</span><span class="pill">nextpnr</span><span class="pill">Yosys</span><span class="pill">cocotb</span></div>
